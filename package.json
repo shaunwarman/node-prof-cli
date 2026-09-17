@@ -1,0 +1,62 @@
+{
+  "name": "node-prof-cli",
+  "version": "0.1.0",
+  "description": "Heap snapshots, CPU profiles, and allocation sampling of running Node.js processes, locally or over ssh, streamed to your machine. Includes a preparation guide and local summarize/diff analysis.",
+  "keywords": [
+    "heap-snapshot",
+    "cpu-profile",
+    "profiling",
+    "memory-leak",
+    "inspector",
+    "devtools-protocol",
+    "ssh",
+    "pm2",
+    "diagnostics",
+    "nodejs"
+  ],
+  "license": "MIT",
+  "author": "Shaun Warman",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shaunwarman/node-prof-cli.git"
+  },
+  "homepage": "https://github.com/shaunwarman/node-prof-cli#readme",
+  "bugs": {
+    "url": "https://github.com/shaunwarman/node-prof-cli/issues"
+  },
+  "type": "module",
+  "bin": {
+    "node-prof-cli": "./src/cli.js"
+  },
+  "files": [
+    "src/",
+    "docs/spec.md",
+    "README.md",
+    "LICENSE.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@10.7.1",
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "pretest": "node -e \"const m=+process.versions.node.split('.')[0]; if (m<22){console.error('node-prof-cli tests need Node 22+ (try: nvm use 26); current '+process.version); process.exit(1)}\"",
+    "test": "node --test --test-timeout=60000 test/*.test.js",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --check .",
+    "format:fix": "prettier --write .",
+    "pack:check": "npm pack --dry-run",
+    "prepublishOnly": "pnpm lint && pnpm format && pnpm test"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.9.1",
+    "eslint-config-prettier": "^10.1.8",
+    "globals": "^17.12.0",
+    "prettier": "^3.6.0",
+    "ws": "^8.21.3"
+  }
+}

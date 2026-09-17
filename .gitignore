@@ -1,0 +1,9 @@
+node_modules/
+output/
+*.webm
+*.mp4
+.DS_Store
+
+*.heapsnapshot
+*.cpuprofile
+*.heapprofile
