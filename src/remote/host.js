@@ -10,9 +10,10 @@
  * @property {string} label              "local" or the ssh destination.
  * @property {string | undefined} user   The user commands run as, when known.
  * @property {boolean} isLocal
- * @property {(cmd: string, args?: string[], options?: {timeoutMs?: number}) => Promise<{code: number, stdout: string, stderr: string}>} exec
+ * @property {(cmd: string, args?: string[], options?: {timeoutMs?: number, maxBytes?: number}) => Promise<{code: number, stdout: string, stderr: string, truncated?: boolean}>} exec
  * @property {(pid: number, signal: string) => Promise<void>} signal
  * @property {(port: number) => Promise<InspectorEndpoint>} openInspectorPort
+ * @property {() => Promise<void>} close  Release any shared ssh connection.
  */
 
 import { spawn } from 'node:child_process';
@@ -26,29 +27,49 @@ import { SshHost } from './ssh.js';
  * @param {string[]} [options.sshOpts]  Extra `-o` options.
  * @param {string} [options.sshBinary]
  * @param {boolean} [options.compress]  Compress the inspector tunnel (default on).
+ * @param {boolean} [options.multiplex]  Share one ssh connection across execs.
  * @returns {Remote}
  */
-export function createHost({ host, sshOpts = [], sshBinary = 'ssh', compress = true } = {}) {
-  return host ? new SshHost({ host, sshOpts, sshBinary, compress }) : new LocalHost();
+export function createHost({
+  host,
+  sshOpts = [],
+  sshBinary = 'ssh',
+  compress = true,
+  multiplex = false,
+} = {}) {
+  return host ? new SshHost({ host, sshOpts, sshBinary, compress, multiplex }) : new LocalHost();
 }
 
 /**
  * Run a local command and collect its output.
  * @param {string} cmd
  * @param {string[]} args
- * @param {{timeoutMs?: number, env?: NodeJS.ProcessEnv}} [options]
- * @returns {Promise<{code: number, stdout: string, stderr: string}>}
+ * @param {{timeoutMs?: number, env?: NodeJS.ProcessEnv, maxBytes?: number}} [options]
+ *   `maxBytes` caps each of stdout and stderr; `truncated` is set on the result when it bites.
+ * @returns {Promise<{code: number, stdout: string, stderr: string, truncated?: boolean}>}
  */
-export function run(cmd, args = [], { timeoutMs = 30_000, env } = {}) {
+export function run(cmd, args = [], { timeoutMs = 30_000, env, maxBytes } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], env });
     let stdout = '';
     let stderr = '';
+    let truncated = false;
+    const append = (current, chunk) => {
+      if (maxBytes === undefined) return current + chunk;
+      const room = maxBytes - current.length;
+      if (room <= 0) {
+        truncated = true;
+        return current;
+      }
+      const text = String(chunk);
+      if (text.length > room) truncated = true;
+      return current + text.slice(0, room);
+    };
     child.stdout.on('data', (chunk) => {
-      stdout += chunk;
+      stdout = append(stdout, chunk);
     });
     child.stderr.on('data', (chunk) => {
-      stderr += chunk;
+      stderr = append(stderr, chunk);
     });
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
@@ -60,7 +81,7 @@ export function run(cmd, args = [], { timeoutMs = 30_000, env } = {}) {
     });
     child.on('close', (code) => {
       clearTimeout(timer);
-      resolve({ code: code ?? 1, stdout, stderr });
+      resolve({ code: code ?? 1, stdout, stderr, ...(truncated ? { truncated } : {}) });
     });
   });
 }

@@ -71,8 +71,17 @@ Capture (needs a pid; add --host for a remote server)
   ps                  list Node processes (pm2 view when available)
 
 Analyse (local files, no process needed)
-  summarize <file>    top classes (.heapsnapshot), functions (.cpuprofile, .heapprofile)
+  summarize <file>    top classes (.heapsnapshot), functions (.cpuprofile, .heapprofile),
+                      crash analysis (Node diagnostic report, report.*.json)
   diff <a> <b>        what grew between two .heapsnapshot files
+
+Fleet (many hosts in one inventory)
+  fleet init          scaffold fleet.json from your ~/.ssh/config, for review
+  fleet hosts         show exactly which hosts a selector resolves to
+  fleet lint          check fleet.json for errors and warnings
+  fleet ps            processes across a host set, in one table
+  fleet probes        list the read-only probes and how many hosts each applies to
+  fleet run <probe>   run one probe across a host set; raw output per host
 
 Other
   guide               how to prepare, which capture to use, what is safe
@@ -83,16 +92,24 @@ Options a command does not use are accepted with a `note: --x ignored by <comman
 
 ### Global options
 
-| Option               | Default     | Meaning                                                                                                                               |
-| -------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `--host <user@host>` | local       | Remote host or ssh alias. Everything runs through your `ssh`.                                                                         |
-| `--port <n>`         | 9229        | Inspector port on the target. Only needed for processes started with `--inspect-port`.                                                |
-| `--ssh-opt <opt>`    |             | Extra `ssh -o` option, repeatable, e.g. `--ssh-opt ProxyJump=bastion`.                                                                |
-| `--no-compress`      | compress on | Turn off ssh compression on the inspector tunnel. Leave it on: snapshots are JSON and the target stays paused for the whole transfer. |
-| `--json`             | off         | Exactly one JSON object on stdout; progress and warnings go to stderr.                                                                |
-| `--yes`, `-y`        | off         | Skip confirmations (the remote full-snapshot prompt).                                                                                 |
-| `--verbose`          | off         | Extra progress output and stack traces.                                                                                               |
-| `--help`, `-h`       |             | Usage.                                                                                                                                |
+| Option                 | Default            | Meaning                                                                                                                                |
+| ---------------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `--host <user@host>`   | local              | Remote host or ssh alias. Everything runs through your `ssh`.                                                                          |
+| `--port <n>`           | 9229               | Inspector port on the target. Only needed for processes started with `--inspect-port`.                                                 |
+| `--ssh-opt <opt>`      |                    | Extra `ssh -o` option, repeatable, e.g. `--ssh-opt ProxyJump=bastion`.                                                                 |
+| `--no-compress`        | compress on        | Turn off ssh compression on the inspector tunnel. Leave it on: snapshots are JSON and the target stays paused for the whole transfer.  |
+| `--json`               | off                | Exactly one JSON object on stdout; progress and warnings go to stderr.                                                                 |
+| `--yes`, `-y`          | off                | Skip confirmations (the remote full-snapshot prompt).                                                                                  |
+| `--verbose`            | off                | Extra progress output and stack traces.                                                                                                |
+| `--help`, `-h`         |                    | Usage.                                                                                                                                 |
+| `--fleet <path>`       |                    | Fleet file. Default: `$NODE_PROF_FLEET`, then `./fleet.json`, then `~/.config/node-prof-cli/fleet.json`.                               |
+| `--hosts <selector>`   | `all`              | Which hosts to act on. See [Fleet](#fleet).                                                                                            |
+| `--ssh-config <path>`  | `~/.ssh/config`    | ssh config read by `fleet init` and `fleet lint`.                                                                                      |
+| `--concurrency <n>`    | fleet file, else 8 | How many hosts are worked on at once.                                                                                                  |
+| `--timeout <time>`     | `60s`              | Wall clock allowed per host before it is recorded as failed.                                                                           |
+| `--no-multiplex`       | multiplex on       | Fleet commands share one ssh connection per host; this turns that off.                                                                 |
+| `--probes <dir>`       |                    | Extra directory of probe `.sh` files, repeatable. Also `$NODE_PROF_PROBES` (colon separated). Later directories override earlier ones. |
+| `--param <name=value>` |                    | `fleet run`: a probe parameter, repeatable.                                                                                            |
 
 ### `ps`
 
@@ -215,6 +232,195 @@ Customer           400,000  18.3 MB   5.1%
 Take a snapshot, wait a few minutes while the leak accumulates, take another, and diff: the
 classes whose count keeps climbing are the leak.
 
+### Fleet
+
+One inventory file describes every host, so commands can address a role or a group instead of a
+single `--host`. Connectivity is deliberately **not** in this file: hostnames, users, ports, keys
+and jump hosts stay in `~/.ssh/config`, and a host's key here _is_ the ssh destination, so the two
+cannot drift apart. The file adds only what ssh cannot express.
+
+```sh
+node-prof-cli fleet init                      # scaffold from ~/.ssh/config
+node-prof-cli fleet lint                      # check it
+node-prof-cli fleet hosts --hosts imap,sqlite # see the blast radius
+```
+
+```json
+{
+  "version": 1,
+  "defaults": { "user": "deploy", "concurrency": 8, "inspectorPort": 9229 },
+  "roles": {
+    "imap": { "apps": ["imap-993", "imap-2993"], "ecosystem": "ecosystem-imap.json" },
+    "sqlite": { "apps": ["sqlite", "sqlite-bree", "sqlite-worker"] },
+    "mongo": { "capture": false }
+  },
+  "hosts": {
+    "imap-dp-dv-co": { "roles": ["imap"], "dc": "dp-dv-co" },
+    "sqlite-dp-dv-co": { "roles": ["sqlite"], "dc": "dp-dv-co" },
+    "imap-eu-1": { "roles": ["imap"], "dc": "eu-1", "ssh": "deploy@10.1.2.3" }
+  },
+  "groups": { "node": ["imap", "sqlite"], "storage": ["sqlite", "mongo"] }
+}
+```
+
+`roles[].apps` is what a host is expected to be running, which is what later makes
+"declared config vs what is actually running" checkable. `capture: false` marks hosts that belong
+in the inventory for context but must never be signalled or profiled. `ssh` is the escape hatch for
+a host with no alias yet. Values merge host -> role -> `defaults`, and arrays are unioned.
+
+**Selectors** for `--hosts`, comma separated to union, with a leading `-` to exclude:
+
+| Selector               | Meaning                                    |
+| ---------------------- | ------------------------------------------ |
+| `all`                  | Every host in the file                     |
+| `imap`                 | A group, role or host name                 |
+| `role:imap`            | Only a role (use when a name is ambiguous) |
+| `group:node`           | Only a group                               |
+| `host:imap-eu-1`       | One host                                   |
+| `dc:dp-dv-co`          | Everything in one datacenter               |
+| `node,-mongo-dp-dv-co` | A group minus one host                     |
+
+A selector that matches nothing, or matches two namespaces at once, is an error rather than a
+guess. `fleet hosts` resolves a selector without contacting anything, so you can always answer
+"which machines will this touch?" first.
+
+### `fleet ps`
+
+`pm2 jlist` and `ps` across every host a selector resolves to, merged into one table. Read-only by
+construction: no signals, no tunnels and no inspector probe, so it is safe to point at the whole
+fleet. Use the single-host [`ps`](#ps) when you need to know which pid holds the inspector.
+
+```sh
+node-prof-cli fleet ps --hosts imap,sqlite
+```
+
+```
+HOST             NAME      ID      PID     RSS  STATUS  RESTARTS  UPTIME
+---------------  --------  --  -------  ------  ------  --------  -------
+imap-dp-dv-co    imap-993   4  4050706  842 MB  online        35   1h 30m
+sqlite-dp-dv-co  sqlite     1  4115562  2.3 GB  online         5   3m 49s
+
+2/2 host(s) reached, 24 process(es)
+
+most restarts:
+  imap-dp-dv-co/imap-993 35
+```
+
+An unreachable host is a reported outcome, not a failed run: the command still exits `0`, lists
+what it did reach, and prints the rest under `not reached`. A host that was never contacted is
+never reported as missing a process, because nothing is known about what runs on it.
+
+When a role declares `apps`, anything expected but absent is listed under
+`expected by the fleet file but not running`. Filling in `roles[].apps` is what turns that from an
+empty check into a useful one.
+
+Fleet commands share one ssh connection per host (`ControlMaster`), so a fan-out pays one handshake
+and one MFA prompt per host rather than one per call, and drops the shared connection when the
+command ends. The capture commands deliberately do not multiplex: they open a long-lived `-L`
+tunnel over the same connection, and tearing that connection down would take the tunnel with it.
+`--no-multiplex` turns sharing off if your ssh setup dislikes it.
+
+`fleet init` infers a role from the alias prefix (`imap-dp-dv-co` -> `imap`) and a datacenter from
+the rest, and it writes the result for you to review rather than inferring at run time. Aliases it
+cannot classify are written with `"roles": []` and listed, and ssh entries with no `HostName` or
+`User` are skipped. `fleet lint` exits non-zero on errors; warnings alone still exit `0`.
+
+### Probes: `fleet probes`, `fleet run`
+
+A probe is a small **read-only** shell script the CLI runs on every host it applies to, so a health
+check that was a pasted ssh command becomes `fleet run <probe>`. Built-in probes live in
+[`probes/`](probes/); your own go in a directory passed with `--probes`.
+
+```sh
+node-prof-cli fleet probes                          # what exists, and how many hosts each applies to
+node-prof-cli fleet run pm2-exits --hosts imap,api  # crash loops: pm2 exits per hour and by signal
+node-prof-cli fleet run node-limits --param app=api # node_args and memory limits pm2 really runs with
+node-prof-cli fleet run host-memory --hosts mongo   # memory, swap, live paging, memory pressure
+```
+
+Built in: `pm2-exits`, `node-limits`, `cron-pm2`, `host-memory`, and `kernel-oom` (needs sudo).
+
+```
+== imap-dp-dv-co (imap) 1.4 s ==
+# exits per hour (host time), newest last
+      9 2026-11-04T11
+     24 2026-11-04T12
+...
+# exits by signal
+     52 via signal [SIGABRT]
+
+2/2 host(s) ran pm2-exits
+```
+
+- **Read-only by construction.** Every probe declares `# mutates: false`, and the loader also scans the
+  script for obvious changes (`rm`, `kill`, `pm2 restart`, `systemctl restart`, writes to files, ...)
+  and refuses the whole probe directory if one looks like it changes state. It is a scan, not a
+  sandbox: read a probe before you add it.
+- **Sudo is yours.** A probe marked `# needs: sudo` is never run. `fleet run` prints the exact
+  `ssh host -- sudo sh -c '...'` line for each host and exits `3`.
+- **Parameters are not spliced into scripts.** `--param name=value` is checked against a narrow
+  pattern (letters, digits and `_ . : @ / -`, up to 64) and handed to the script as a quoted
+  environment variable, `PROBE_<NAME>`.
+- **Partial results.** An unreachable host is listed under its name and the run still exits `0`. A
+  non-zero exit from the script is shown, not treated as failure (`grep` exits 1 when it finds
+  nothing). Output is capped at 256 KB per stream per host.
+- **Where it runs.** Probes run on hosts marked `capture: false` (mongo, redis) too: that flag only
+  protects against signalling processes. The script is sent as `sh -c '<script>'`, so a command inside
+  it that reads stdin cannot swallow the rest of the script.
+
+A probe file starts with its metadata as comments:
+
+```sh
+#!/bin/sh
+# probe: pm2-exits
+# summary: pm2 process exits per hour and by signal
+# roles: node            # role, group or selector terms; "all" for every host; -x excludes
+# mutates: false         # required
+# timeout: 30s           # optional, up to 2m
+# param: app optional    # optional, repeatable; "required" or "optional"
+# needs: sudo            # optional; the CLI will not run it
+# shell: bash            # optional; default sh
+```
+
+### Crash reports: `fetch reports`, `summarize report.*.json`
+
+Start a Node process with `--report-on-fatalerror --report-directory=/var/tmp/node-reports` and Node
+writes a JSON report when it dies of a fatal error such as a full heap, including the cases where
+the process dies in native code and the log shows only a C++ stack. `fetch reports` copies the
+newest ones to your machine and `summarize` reads them.
+
+```sh
+node-prof-cli fetch reports --hosts api,imap --last 3 --out ./reports
+node-prof-cli summarize reports/imap-dp-dv-co-report.20261104.164821.208257.0.001.json
+```
+
+```
+Allocation failed - JavaScript heap out of memory (OOMError)
+heap used   1.9 GB of a 2.0 GB limit (93%)  [default limit]
+
+HEAP SPACE                  USED      %
+large_object_space        1.3 GB  70.0%
+old_space                 603 MB  30.8%
+...
+JavaScript stack: none
+native frames (after the failure handler):
+  v8::internal::JsonParser<unsigned short>::BuildJsonArray()
+  v8::internal::Builtin_JsonParse(...)
+
+- 70% of the used heap (1370 MB) is in large-object space: a few very large strings or arrays ...
+- No --max-old-space-size in the command line or NODE_OPTIONS: the default limit (2096 MB) applied.
+```
+
+- `fetch reports` takes `--host user@host` or a fleet selector (`--hosts`), `--last <n>` (default 3
+  per host), `--remote-dir` (default `/var/tmp/node-reports`) and `--out` (default `./reports`).
+  Nothing is written on the host. A report that was already fetched is kept, not downloaded again.
+- **Reports contain the process's environment variables** (database passwords included) and its
+  network details. The copies are written mode `0600`, and `summarize` never prints them: only
+  heap, resource and stack fields are read, plus the value of `NODE_OPTIONS`. Do not attach a raw
+  report to a ticket or paste it into a chat.
+- An empty JavaScript stack means the process died inside native code (the usual case for a
+  `JSON.parse` of something huge). The heap-space table and the native frames are then the evidence.
+
 ## Output files
 
 `<host>-<pid>-<YYYY-MM-DDTHH-mm-ss>.<ext>` in `--out`. The host label is the ssh host without
@@ -317,7 +523,7 @@ host, then `--host <docker host> --port 9229`. Not automated in v1.
 ```sh
 nvm use               # .nvmrc says 26
 pnpm install
-pnpm test             # 28 tests: protocol client, local and fake-ssh capture flows, analysers, CLI
+pnpm test             # 47 tests: protocol client, local and fake-ssh capture flows, analysers, fleet inventory, CLI
 pnpm lint
 pnpm format:fix
 ```

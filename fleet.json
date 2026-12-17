@@ -1,0 +1,159 @@
+{
+  "version": 1,
+  "defaults": {
+    "user": "deploy",
+    "concurrency": 8,
+    "inspectorPort": 9229
+  },
+  "roles": {
+    "api": {
+      "apps": []
+    },
+    "bree": {
+      "apps": []
+    },
+    "caldav": {
+      "apps": []
+    },
+    "carddav": {
+      "apps": []
+    },
+    "imap": {
+      "apps": []
+    },
+    "mongo": {
+      "capture": false
+    },
+    "mx1": {
+      "apps": []
+    },
+    "mx2": {
+      "apps": []
+    },
+    "pop3": {
+      "apps": []
+    },
+    "redis": {
+      "capture": false
+    },
+    "smtp": {
+      "apps": []
+    },
+    "sqlite": {
+      "apps": []
+    },
+    "web": {
+      "apps": []
+    }
+  },
+  "hosts": {
+    "api-dp-dv-co": {
+      "roles": [
+        "api"
+      ],
+      "dc": "dp-dv-co"
+    },
+    "bree-dp-dv-co": {
+      "roles": [
+        "bree"
+      ],
+      "dc": "dp-dv-co"
+    },
+    "caldav-dp-dv-co": {
+      "roles": [
+        "caldav"
+      ],
+      "dc": "dp-dv-co"
+    },
+    "carddav-dp-dv-co": {
+      "roles": [
+        "carddav"
+      ],
+      "dc": "dp-dv-co"
+    },
+    "imap-dp-dv-co": {
+      "roles": [
+        "imap"
+      ],
+      "dc": "dp-dv-co"
+    },
+    "mongo-dp-dv-co": {
+      "roles": [
+        "mongo"
+      ],
+      "dc": "dp-dv-co"
+    },
+    "mx1-do-sf-ca": {
+      "roles": [
+        "mx1"
+      ],
+      "dc": "do-sf-ca"
+    },
+    "mx1-dp-dv-co": {
+      "roles": [
+        "mx1"
+      ],
+      "dc": "dp-dv-co"
+    },
+    "mx2-do-ny-ny": {
+      "roles": [
+        "mx2"
+      ],
+      "dc": "do-ny-ny"
+    },
+    "mx2-dp-dv-co": {
+      "roles": [
+        "mx2"
+      ],
+      "dc": "dp-dv-co"
+    },
+    "pop3-dp-dv-co": {
+      "roles": [
+        "pop3"
+      ],
+      "dc": "dp-dv-co"
+    },
+    "redis-dp-dv-co": {
+      "roles": [
+        "redis"
+      ],
+      "dc": "dp-dv-co"
+    },
+    "smtp-dp-dv-co-3": {
+      "roles": [
+        "smtp"
+      ],
+      "dc": "dp-dv-co"
+    },
+    "smtp-vu-sj-ca": {
+      "roles": [
+        "smtp"
+      ],
+      "dc": "vu-sj-ca"
+    },
+    "sqlite-dp-dv-co": {
+      "roles": [
+        "sqlite"
+      ],
+      "dc": "dp-dv-co"
+    },
+    "web-dp-dv-co": {
+      "roles": [
+        "web"
+      ],
+      "dc": "dp-dv-co"
+    }
+  },
+  "groups": {
+    "node": [
+      "imap",
+      "pop3",
+      "smtp",
+      "api",
+      "bree",
+      "sqlite",
+      "mx1",
+      "mx2"
+    ]
+  }
+}

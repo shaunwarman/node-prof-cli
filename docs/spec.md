@@ -52,6 +52,7 @@ tunnel stalled a production worker for 1 m 44 s. JSON compresses several-fold.
 | `src/remote/local.js`         | `process.kill` and direct 127.0.0.1                                          |
 | `src/remote/ssh.js`           | `ssh host -- cmd`, `kill -USR1`, tunnel                                      |
 | `src/remote/tunnel.js`        | `ssh -N -L` lifecycle, free port, readiness polling, cleanup                 |
+| `src/probes.js`               | probe files: header parsing, read-only scan, params, host selection, command |
 | `src/procs.js`                | `pm2 jlist` and `ps` parsing, the is-it-Node check that gates every signal   |
 | `src/capture/*.js`            | heap (streamed to disk), cpu, sample, stats, abortable wait                  |
 | `src/analyze/heapsnapshot.js` | streaming class aggregation, summarize, diff                                 |
@@ -124,7 +125,7 @@ analysers against hand-written snapshots and profiles with known numbers plus th
 ## Roadmap
 
 - `--worker <n>`: attach to `worker_threads` targets through the `NodeWorker` domain (Bree jobs).
-- `--maintenance-marker`: touch and remove the pm2 health-check marker around long captures.
+- Dropped: `--maintenance-marker`. The pm2 health check only alerts on stopped or errored processes and an open inspector does not trip it; see `docs/plan-fleet-check.md`.
 - `--pm2 <path>` for non-standard pm2 locations.
 - `fetch`: scp files produced by `--heapsnapshot-signal` or `--cpu-prof` on hosts that use them.
 - Retained-size summary once a dominator-tree pass is worth its cost.

@@ -28,6 +28,9 @@ export class LocalHost {
   async openInspectorPort(port) {
     return { host: '127.0.0.1', port, close: async () => {} };
   }
+
+  /** Nothing is shared locally; present so callers can treat hosts alike. */
+  async close() {}
 }
 
 function safeUsername() {

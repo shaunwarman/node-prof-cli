@@ -3,24 +3,44 @@
  * before anything that needs newer syntax or globals is loaded.
  */
 
-import { mkdir } from 'node:fs/promises';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 
 import { summarizeCpuProfile, summarizeHeapProfile } from './analyze/cpuprofile.js';
+import { looksLikeReport, summarizeReport } from './analyze/report.js';
 import { diffHeapSnapshots, summarizeHeapSnapshot } from './analyze/heapsnapshot.js';
 import { cpuProfile } from './capture/cpu.js';
 import { takeHeapSnapshot } from './capture/heap.js';
+import { DEFAULT_REPORT_DIR, fetchReports, validateReportDir } from './capture/reports.js';
 import { allocationSample } from './capture/sample.js';
 import { heapStats } from './capture/stats.js';
 import { DEFAULTS, outputName, parseBytes, parseDuration } from './config.js';
+import { DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT_MS, fanout } from './fleet/fanout.js';
 import { emit, formatBytes, formatMs, formatUptime, log, table } from './format.js';
 import { GUIDE } from './guide.js';
 import { CdpSession } from './cdp.js';
 import { closeInspector, discover, ensureOpen, identify, rewriteWsUrl } from './inspector.js';
+import {
+  FLEET_FILENAME,
+  buildFleet,
+  loadFleet,
+  parseSshConfig,
+  resolveHosts,
+  sshConfigPath,
+  validateFleet,
+} from './inventory.js';
 import { listProcesses, requireNodePid } from './procs.js';
-import { createHost } from './remote/host.js';
+import {
+  MAX_OUTPUT_BYTES,
+  buildCommand,
+  loadProbes,
+  probeDirs,
+  probeHosts,
+  resolveParams,
+} from './probes.js';
+import { createHost, shellJoin } from './remote/host.js';
 
 export const USAGE = `node-prof-cli <command> [options]
 
@@ -33,8 +53,20 @@ Capture (needs a pid; add --host for a remote server)
   ps                       List Node processes (pm2 view when available)
 
 Analyse (local files, no process needed)
-  summarize <file>         Top classes (.heapsnapshot), functions (.cpuprofile, .heapprofile)
+  summarize <file>         Top classes (.heapsnapshot), functions (.cpuprofile, .heapprofile),
+                           crash analysis (Node diagnostic report, report.*.json)
   diff <a> <b>             What grew between two .heapsnapshot files
+
+Reports (Node diagnostic reports written on a fatal error such as a full heap)
+  fetch reports            Copy the newest report.*.json files from --host or --hosts to --out
+
+Fleet (many hosts in one inventory; read-only)
+  fleet init               Scaffold fleet.json from your ~/.ssh/config, for review
+  fleet hosts              Show exactly which hosts a selector resolves to
+  fleet lint               Check fleet.json for errors and warnings
+  fleet ps                 Processes across a host set, in one table
+  fleet probes             List the read-only probes and how many hosts each applies to
+  fleet run <probe>        Run one probe across a host set; raw output per host
 
 Other
   guide                    How to prepare, which capture to use, what is safe
@@ -62,6 +94,23 @@ Capture options
 
 Analyse options
   --top <n>                Rows to show (default: ${DEFAULTS.top})
+
+Fleet options
+  --fleet <path>           Fleet file (default: $NODE_PROF_FLEET, ./${FLEET_FILENAME}, then
+                           ~/.config/node-prof-cli/${FLEET_FILENAME})
+  --hosts <selector>       all | <group> | <role> | host:x | role:x | group:x | dc:x
+                           Comma separated to union; a leading - excludes (node,-mongo-1)
+  --ssh-config <path>      ssh config read by fleet init and lint (default: ~/.ssh/config)
+  --concurrency <n>        Hosts worked on at once (default: fleet defaults, else ${DEFAULT_CONCURRENCY})
+  --timeout <time>         Wall clock allowed per host (default: 60s)
+  --no-multiplex           Do not share one ssh connection per host
+  --probes <dir>           Extra directory of probe .sh files; repeatable
+                           (also $NODE_PROF_PROBES, colon separated; later overrides built-ins)
+  --param <name=value>     fleet run: a probe parameter; repeatable
+
+Fetch options
+  --last <n>               fetch reports: newest n per host (default: 3)
+  --remote-dir <path>      fetch reports: directory on the host (default: ${DEFAULT_REPORT_DIR})
 `;
 
 const OPTION_SPEC = {
@@ -83,6 +132,16 @@ const OPTION_SPEC = {
   'sampling-interval': { type: 'string' },
   probe: { type: 'boolean', default: true },
   top: { type: 'string' },
+  fleet: { type: 'string' },
+  hosts: { type: 'string' },
+  'ssh-config': { type: 'string' },
+  concurrency: { type: 'string' },
+  timeout: { type: 'string' },
+  multiplex: { type: 'boolean', default: true },
+  probes: { type: 'string', multiple: true },
+  param: { type: 'string', multiple: true },
+  last: { type: 'string' },
+  'remote-dir': { type: 'string' },
 };
 
 export const EXIT = { OK: 0, ERROR: 1, USAGE: 2, REFUSED: 3 };
@@ -147,6 +206,28 @@ const COMMAND_OPTIONS = {
   detach: REMOTE_OPTIONS,
   summarize: ['top'],
   diff: ['top'],
+  fetch: [
+    ...REMOTE_OPTIONS,
+    'fleet',
+    'hosts',
+    'concurrency',
+    'timeout',
+    'multiplex',
+    'out',
+    'last',
+    'remote-dir',
+  ],
+  fleet: [
+    'fleet',
+    'hosts',
+    'ssh-config',
+    'force',
+    'concurrency',
+    'timeout',
+    'multiplex',
+    'probes',
+    'param',
+  ],
 };
 
 /**
@@ -180,6 +261,12 @@ function makeContext(values) {
     compress: values.compress,
     outDir: values.out ?? DEFAULTS.outDir,
     top: values.top === undefined ? DEFAULTS.top : positiveInt(values.top, '--top'),
+    fleetPath: values.fleet,
+    concurrency:
+      values.concurrency === undefined
+        ? undefined
+        : positiveInt(values.concurrency, '--concurrency'),
+    timeoutMs: values.timeout === undefined ? DEFAULT_TIMEOUT_MS : parseDuration(values.timeout),
     log,
     debug: values.verbose ? log : () => {},
   };
@@ -284,6 +371,15 @@ function abortOnSigint(ctx) {
 const COMMANDS = {
   async guide() {
     process.stdout.write(GUIDE);
+  },
+
+  async fleet(rest, ctx) {
+    const [sub, ...args] = rest;
+    const known = Object.keys(FLEET_COMMANDS).join(', ');
+    if (!sub) throw new UsageError(`fleet needs a subcommand: ${known}`);
+    const handler = FLEET_COMMANDS[sub];
+    if (!handler) throw new UsageError(`Unknown fleet subcommand "${sub}" (expected ${known})`);
+    await handler(args, ctx);
   },
 
   async ps(_rest, ctx) {
@@ -587,11 +683,134 @@ const COMMANDS = {
     } else if (ext === '.heapprofile') {
       result = await summarizeHeapProfile(file, { top: ctx.top });
       emit({ json: ctx.json, result, text: () => renderHeapProfileSummary(result) });
+    } else if (ext === '.json' && looksLikeReport(await readJsonOrNull(file))) {
+      result = await summarizeReport(file);
+      emit({ json: ctx.json, result, text: () => renderReportSummary(result) });
     } else {
       throw new UsageError(
-        `Unknown file type "${ext}"; expected .heapsnapshot, .cpuprofile or .heapprofile`,
+        `Unknown file type "${ext}"; expected .heapsnapshot, .cpuprofile, .heapprofile or a Node diagnostic report (.json)`,
       );
     }
+  },
+
+  /** Copy diagnostic reports from hosts. Read-only on the host; the copy is mode 0600. */
+  async fetch(rest, ctx) {
+    const [what, ...extra] = rest;
+    if (what !== 'reports') throw new UsageError('fetch needs what to fetch: reports');
+    if (extra.length > 0)
+      throw new UsageError(`fetch reports takes no arguments, got: ${extra.join(' ')}`);
+    const last = ctx.values.last === undefined ? 3 : positiveInt(ctx.values.last, '--last');
+    let dir;
+    try {
+      dir = validateReportDir(ctx.values['remote-dir'] ?? DEFAULT_REPORT_DIR);
+    } catch (error) {
+      throw new UsageError(error.message);
+    }
+    const outDir = path.resolve(ctx.values.out ?? 'reports');
+
+    let targets;
+    let source;
+    if (ctx.host) {
+      targets = [{ name: ctx.host.replace(/^.*@/, ''), ssh: ctx.host, sshOpts: ctx.sshOpts }];
+      source = '--host';
+    } else {
+      const loaded = await loadFleet({ file: ctx.fleetPath });
+      source = loaded.source;
+      const selector = ctx.values.hosts ?? 'all';
+      targets = resolveHosts(loaded.fleet, selector);
+      if (targets.length === 0) throw new Error(`No hosts match "${selector}" in ${source}`);
+    }
+
+    const hosts = targets.map((descriptor) => ({
+      descriptor,
+      remote: createHost({
+        host: descriptor.ssh,
+        sshOpts: descriptor.sshOpts,
+        multiplex: ctx.values.multiplex,
+      }),
+    }));
+
+    let outcomes;
+    try {
+      outcomes = await fanout(
+        hosts,
+        ({ descriptor, remote }) =>
+          fetchReports(remote, { label: descriptor.name, dir, last, outDir }),
+        {
+          concurrency: ctx.concurrency ?? 8,
+          timeoutMs: Math.max(ctx.timeoutMs, 120_000),
+          onSettled: ({ item, ok, value, error }) =>
+            ctx.debug(
+              `${item.descriptor.name}: ${ok ? `${value.length} report(s)` : error.message}`,
+            ),
+        },
+      );
+    } finally {
+      await Promise.all(hosts.map(({ remote }) => remote.close()));
+    }
+
+    const results = outcomes.map(({ item, ok, value, error }) => ({
+      host: item.descriptor.name,
+      ok,
+      error: ok ? undefined : error.message,
+      reports: ok ? value : [],
+    }));
+
+    emit({
+      json: ctx.json,
+      result: { source, remoteDir: dir, outDir, hosts: results },
+      text: () => {
+        const rows = results.flatMap((entry) =>
+          entry.reports.map((report) => ({
+            host: entry.host,
+            time: report.summary?.time ?? '',
+            event: report.summary?.event ?? (report.status === 'failed' ? report.error : ''),
+            heap: report.summary?.heapUsedBytes
+              ? `${formatBytes(report.summary.heapUsedBytes)} / ${formatBytes(report.summary.heapLimitBytes)}`
+              : '',
+            stack: report.summary ? (report.summary.hasJsStack ? 'yes' : 'no') : '',
+            status: report.status,
+            file: path.relative(process.cwd(), report.file) || report.file,
+          })),
+        );
+        const lines = [];
+        if (rows.length > 0)
+          lines.push(
+            table(rows, [
+              { key: 'host', label: 'HOST' },
+              { key: 'time', label: 'TIME' },
+              { key: 'event', label: 'EVENT' },
+              { key: 'heap', label: 'HEAP USED / LIMIT', align: 'right' },
+              { key: 'stack', label: 'JS STACK' },
+              { key: 'status', label: 'STATUS' },
+              { key: 'file', label: 'FILE' },
+            ]),
+            '',
+          );
+        const reached = results.filter((entry) => entry.ok).length;
+        lines.push(
+          `${reached}/${results.length} host(s) reached, ${rows.length} report(s) in ${dir}`,
+        );
+        if (rows.length === 0 && reached > 0)
+          lines.push(
+            `No reports found. They exist only where node ran with --report-on-fatalerror.`,
+          );
+        const failed = results.filter((entry) => !entry.ok);
+        if (failed.length > 0)
+          lines.push(
+            '',
+            'not reached:',
+            ...failed.map((entry) => `  ${entry.host}: ${entry.error}`),
+          );
+        if (rows.length > 0)
+          lines.push(
+            '',
+            'Reports contain the process environment (secrets included); copies are mode 0600. Do not share them.',
+            `Next: node-prof-cli summarize ${quote(rows[0].file)}`,
+          );
+        return lines.join('\n');
+      },
+    });
   },
 
   async diff(rest, ctx) {
@@ -623,6 +842,68 @@ function describeInspector(inspector) {
   if (!inspector) return '-';
   if (!inspector.opened) return 'was already open; left open';
   return inspector.closed ? 'closed' : `still open (${inspector.detail})`;
+}
+
+async function readJsonOrNull(file) {
+  try {
+    return JSON.parse(await readFile(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function renderReportSummary(result) {
+  const { heap } = result;
+  const lines = [
+    result.file,
+    `${result.event}${result.trigger ? ` (${result.trigger})` : ''}`,
+    `${result.time ?? ''}  pid ${result.pid}  node ${result.nodeVersion}  cwd ${result.cwd}`,
+    `command: ${result.commandLine.join(' ')}`,
+    '',
+    `heap used   ${formatBytes(heap.usedBytes)} of a ${formatBytes(heap.limitBytes)} limit` +
+      (heap.usedPercent === undefined ? '' : ` (${heap.usedPercent.toFixed(0)}%)`) +
+      (result.heapLimitFlagMb
+        ? `  [--max-old-space-size=${result.heapLimitFlagMb}]`
+        : '  [default limit]'),
+    `rss         ${formatBytes(result.rssBytes)}` +
+      (result.systemFreeBytes === undefined
+        ? ''
+        : `   host free ${formatBytes(result.systemFreeBytes)} of ${formatBytes(result.systemTotalBytes)}`),
+    `external    ${formatBytes(heap.externalBytes)}` +
+      (result.cpuSeconds === undefined
+        ? ''
+        : `   cpu ${result.cpuSeconds.toFixed(0)} s over the process lifetime`),
+    '',
+    table(
+      heap.spaces.map((space) => ({
+        space: space.name,
+        used: formatBytes(space.usedBytes),
+        pct: `${space.percent.toFixed(1)}%`,
+      })),
+      [
+        { key: 'space', label: 'HEAP SPACE' },
+        { key: 'used', label: 'USED', align: 'right' },
+        { key: 'pct', label: '%', align: 'right' },
+      ],
+    ),
+    '',
+  ];
+  if (result.jsStack.available) {
+    lines.push(
+      'JavaScript stack:',
+      ...result.jsStack.frames.slice(0, 15).map((frame) => `  ${frame}`),
+    );
+  } else {
+    lines.push('JavaScript stack: none');
+  }
+  if (result.nativeFrames.length > 0)
+    lines.push(
+      '',
+      'native frames (after the failure handler):',
+      ...result.nativeFrames.map((frame) => `  ${frame}`),
+    );
+  if (result.notes.length > 0) lines.push('', ...result.notes.map((note) => `- ${note}`));
+  return lines.join('\n');
 }
 
 const quote = (file) => (/[\s'"]/.test(file) ? JSON.stringify(file) : file);
@@ -714,3 +995,456 @@ function renderHeapProfileSummary(result) {
     'Allocations attributed to the function that made them, sampled. Open in Chrome DevTools > Memory for the call tree.',
   ].join('\n');
 }
+
+/* ---------------------------------------------------------------- fleet -- */
+
+async function fileExists(file) {
+  try {
+    await access(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readSshConfig(ctx) {
+  const file = ctx.values['ssh-config'] ?? sshConfigPath();
+  return { file, entries: parseSshConfig(await readFile(file, 'utf8')) };
+}
+
+const FLEET_COMMANDS = {
+  /** Scaffold a fleet file from ssh config. Writes for review; infers nothing at run time. */
+  /**
+   * Processes across a host set. Read-only by construction: no signals, no
+   * tunnels and no inspector probe, so it is safe to point at the whole fleet.
+   */
+  async ps(_rest, ctx) {
+    const { fleet, source } = await loadFleet({ file: ctx.fleetPath });
+    const selector = ctx.values.hosts ?? 'all';
+    const selected = resolveHosts(fleet, selector);
+    if (selected.length === 0) throw new Error(`No hosts match "${selector}" in ${source}`);
+
+    const targets = selected.map((descriptor) => ({
+      descriptor,
+      remote: createHost({
+        host: descriptor.ssh,
+        sshOpts: descriptor.sshOpts,
+        multiplex: ctx.values.multiplex,
+      }),
+    }));
+
+    let outcomes;
+    try {
+      outcomes = await fanout(targets, ({ remote }) => listProcesses(remote), {
+        concurrency: ctx.concurrency ?? fleet.defaults?.concurrency ?? DEFAULT_CONCURRENCY,
+        timeoutMs: ctx.timeoutMs,
+        onSettled: ({ item, ok, value, error, elapsedMs }) =>
+          ctx.debug(
+            `${item.descriptor.name}: ` +
+              `${ok ? `${value.rows.length} process(es)` : error.message} ` +
+              `(${formatMs(elapsedMs)})`,
+          ),
+      });
+    } finally {
+      await Promise.all(targets.map(({ remote }) => remote.close()));
+    }
+
+    const hosts = outcomes.map(({ item, ok, value, error, elapsedMs }) => {
+      const processes = ok ? value.rows : [];
+      const running = new Set(processes.filter((row) => !row.isPm2Daemon).map((row) => row.name));
+      return {
+        host: item.descriptor.name,
+        roles: item.descriptor.roles,
+        ok,
+        error: ok ? undefined : error.message,
+        pm2: ok ? value.pm2 : undefined,
+        elapsedMs,
+        // Only claim an app is missing on a host we actually reached; an
+        // unreachable host tells us nothing about what is running on it.
+        missing: ok ? item.descriptor.apps.filter((app) => !running.has(app)) : [],
+        processes,
+      };
+    });
+
+    emit({
+      json: ctx.json,
+      result: { fleet: source, selector, hosts },
+      text: () => {
+        const rows = hosts.flatMap((entry) =>
+          entry.processes.map((row) => ({
+            host: entry.host,
+            name: row.isPm2Daemon ? '(pm2 daemon)' : (row.name ?? ''),
+            id: row.pmId ?? '',
+            pid: row.pid,
+            rss: row.rssBytes ? formatBytes(row.rssBytes) : '',
+            status: row.status ?? '',
+            restarts: row.restarts ?? '',
+            uptime: formatUptime(row.uptimeMs),
+          })),
+        );
+
+        const lines = [];
+        if (rows.length > 0)
+          lines.push(
+            table(rows, [
+              { key: 'host', label: 'HOST' },
+              { key: 'name', label: 'NAME' },
+              { key: 'id', label: 'ID', align: 'right' },
+              { key: 'pid', label: 'PID', align: 'right' },
+              { key: 'rss', label: 'RSS', align: 'right' },
+              { key: 'status', label: 'STATUS' },
+              { key: 'restarts', label: 'RESTARTS', align: 'right' },
+              { key: 'uptime', label: 'UPTIME', align: 'right' },
+            ]),
+            '',
+          );
+
+        const reached = hosts.filter((entry) => entry.ok).length;
+        lines.push(`${reached}/${hosts.length} host(s) reached, ${rows.length} process(es)`);
+
+        const churn = hosts
+          .flatMap((entry) =>
+            entry.processes
+              .filter((row) => (row.restarts ?? 0) > 0)
+              .map((row) => ({ host: entry.host, name: row.name, restarts: row.restarts })),
+          )
+          .sort((a, b) => b.restarts - a.restarts)
+          .slice(0, 5);
+        if (churn.length > 0)
+          lines.push(
+            '',
+            'most restarts:',
+            ...churn.map((row) => `  ${row.host}/${row.name} ${row.restarts}`),
+          );
+
+        const missing = hosts.filter((entry) => entry.missing.length > 0);
+        if (missing.length > 0)
+          lines.push(
+            '',
+            'expected by the fleet file but not running:',
+            ...missing.map((entry) => `  ${entry.host}: ${entry.missing.join(', ')}`),
+          );
+
+        const failed = hosts.filter((entry) => !entry.ok);
+        if (failed.length > 0)
+          lines.push(
+            '',
+            'not reached:',
+            ...failed.map((entry) => `  ${entry.host}: ${entry.error}`),
+          );
+
+        return lines.join('\n');
+      },
+    });
+  },
+
+  /** The probes available, and how many hosts of the fleet each applies to. */
+  async probes(_rest, ctx) {
+    const probes = await loadProbes(probeDirs(ctx.values));
+    let fleet;
+    try {
+      ({ fleet } = await loadFleet({ file: ctx.fleetPath }));
+    } catch (error) {
+      ctx.debug(`no fleet loaded (${error.message}); not counting hosts`);
+    }
+
+    const list = [...probes.values()].map((probe) => ({
+      id: probe.id,
+      summary: probe.summary,
+      roles: probe.roles,
+      needs: probe.needs,
+      timeoutMs: probe.timeoutMs,
+      params: probe.params,
+      hosts: fleet ? [...probeHosts(probe, fleet)] : undefined,
+      source: probe.source,
+    }));
+
+    emit({
+      json: ctx.json,
+      result: { probes: list },
+      text: () => {
+        const rows = list.map((probe) => ({
+          id: probe.id,
+          roles: probe.roles.join(','),
+          hosts: probe.hosts ? probe.hosts.length : '-',
+          flags: [
+            probe.needs ? `needs ${probe.needs}` : '',
+            ...probe.params.map((param) => `${param.name}${param.required ? '!' : '?'}`),
+          ]
+            .filter(Boolean)
+            .join(' '),
+          summary: probe.summary,
+        }));
+        return [
+          table(rows, [
+            { key: 'id', label: 'PROBE' },
+            { key: 'roles', label: 'ROLES' },
+            { key: 'hosts', label: 'HOSTS', align: 'right' },
+            { key: 'flags', label: 'NOTES' },
+            { key: 'summary', label: 'SUMMARY' },
+          ]),
+          '',
+          `${list.length} probe(s). All are read-only; "needs sudo" probes are printed for you to run, never run by the CLI.`,
+          'Notes: name! = required parameter, name? = optional (--param name=value).',
+        ].join('\n');
+      },
+    });
+  },
+
+  /**
+   * Run one probe on every applicable host of a selection. Read-only by
+   * construction (see probes.js); a probe that needs sudo is handed to the user.
+   */
+  async run(rest, ctx) {
+    const [id, ...extra] = rest;
+    if (!id) throw new UsageError('fleet run needs a probe id (see `node-prof-cli fleet probes`)');
+    if (extra.length > 0) throw new UsageError(`fleet run takes one probe, got: ${rest.join(' ')}`);
+
+    const probes = await loadProbes(probeDirs(ctx.values));
+    const probe = probes.get(id);
+    if (!probe)
+      throw new UsageError(`Unknown probe "${id}" (known: ${[...probes.keys()].join(', ')})`);
+    let params;
+    try {
+      params = resolveParams(probe, ctx.values.param);
+    } catch (error) {
+      throw new UsageError(error.message);
+    }
+
+    const { fleet, source } = await loadFleet({ file: ctx.fleetPath });
+    const selector = ctx.values.hosts ?? 'all';
+    const selected = resolveHosts(fleet, selector);
+    if (selected.length === 0) throw new Error(`No hosts match "${selector}" in ${source}`);
+
+    // Probes are read-only, so unlike captures they may run on hosts marked
+    // `capture: false` (mongo, redis): that flag is about signalling processes.
+    const applicable = probeHosts(probe, fleet);
+    const targets = selected.filter((host) => applicable.has(host.name));
+    const skipped = selected.filter((host) => !applicable.has(host.name)).map((host) => host.name);
+    if (targets.length === 0)
+      throw new Error(
+        `probe ${id} applies to ${probe.roles.join(', ')}; none of the ${selected.length} selected host(s) match`,
+      );
+
+    const { cmd, args } = buildCommand(probe, params);
+
+    if (probe.needs === 'sudo') {
+      const lines = [
+        `probe ${id} needs sudo, so the CLI will not run it. Run it yourself on each host:`,
+        '',
+        ...targets.map(
+          (host) =>
+            `  ${host.name}\n    ssh ${host.ssh} -- ${shellJoin([shellJoin(['sudo', cmd, ...args])])}`,
+        ),
+      ];
+      emit({
+        json: ctx.json,
+        result: {
+          probe: id,
+          handoff: targets.map((host) => ({
+            host: host.name,
+            ssh: host.ssh,
+            command: shellJoin(['sudo', cmd, ...args]),
+          })),
+        },
+        text: () => lines.join('\n'),
+      });
+      throw new RefusedError(`probe ${id} needs sudo; commands printed above for you to run`);
+    }
+
+    const timeoutMs = ctx.values.timeout !== undefined ? ctx.timeoutMs : probe.timeoutMs;
+    const hosts = targets.map((descriptor) => ({
+      descriptor,
+      remote: createHost({
+        host: descriptor.ssh,
+        sshOpts: descriptor.sshOpts,
+        multiplex: ctx.values.multiplex,
+      }),
+    }));
+
+    let outcomes;
+    try {
+      outcomes = await fanout(
+        hosts,
+        ({ remote }) => remote.exec(cmd, args, { timeoutMs, maxBytes: MAX_OUTPUT_BYTES }),
+        {
+          concurrency: ctx.concurrency ?? fleet.defaults?.concurrency ?? DEFAULT_CONCURRENCY,
+          // The exec has its own timeout and kills ssh; this is only the backstop.
+          timeoutMs: timeoutMs + 5000,
+          onSettled: ({ item, ok, value, error, elapsedMs }) =>
+            ctx.debug(
+              `${item.descriptor.name}: ${ok ? `exit ${value.code}` : error.message} (${formatMs(elapsedMs)})`,
+            ),
+        },
+      );
+    } finally {
+      await Promise.all(hosts.map(({ remote }) => remote.close()));
+    }
+
+    const results = outcomes.map(({ item, ok, value, error, elapsedMs }) => ({
+      host: item.descriptor.name,
+      roles: item.descriptor.roles,
+      ok,
+      error: ok ? undefined : error.message,
+      // A non-zero exit is data, not failure: `grep` exits 1 when it finds nothing.
+      exitCode: ok ? value.code : undefined,
+      stdout: ok ? value.stdout : '',
+      stderr: ok ? value.stderr : '',
+      truncated: ok ? Boolean(value.truncated) : false,
+      elapsedMs,
+    }));
+
+    emit({
+      json: ctx.json,
+      result: { fleet: source, probe: id, selector, params, hosts: results, skipped },
+      text: () => {
+        const lines = [];
+        for (const entry of results) {
+          lines.push(
+            `== ${entry.host} (${entry.roles.join(',') || '-'}) ${formatMs(entry.elapsedMs)} ==`,
+          );
+          if (!entry.ok) {
+            lines.push(`  not reached: ${entry.error}`, '');
+            continue;
+          }
+          const out = entry.stdout.replace(/\s+$/, '');
+          if (out) lines.push(out);
+          const err = entry.stderr.replace(/\s+$/, '');
+          if (err) lines.push('-- stderr --', err);
+          if (entry.exitCode !== 0) lines.push(`(exit ${entry.exitCode})`);
+          if (entry.truncated)
+            lines.push(`(output cut at ${formatBytes(MAX_OUTPUT_BYTES)} per stream)`);
+          lines.push('');
+        }
+        const reached = results.filter((entry) => entry.ok).length;
+        lines.push(`${reached}/${results.length} host(s) ran ${id}`);
+        if (skipped.length > 0)
+          lines.push(
+            `not applicable (probe roles: ${probe.roles.join(',')}): ${skipped.join(', ')}`,
+          );
+        return lines.join('\n');
+      },
+    });
+  },
+
+  async init(_rest, ctx) {
+    const target = path.resolve(ctx.fleetPath ?? FLEET_FILENAME);
+    if (!ctx.values.force && (await fileExists(target)))
+      throw new RefusedError(`${target} already exists; re-run with --force to overwrite it`);
+
+    let source;
+    let entries;
+    try {
+      ({ file: source, entries } = await readSshConfig(ctx));
+    } catch (error) {
+      throw new Error(`Cannot read ssh config: ${error.message}`, { cause: error });
+    }
+
+    const { fleet, unassigned, skipped } = buildFleet(entries);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, `${JSON.stringify(fleet, null, 2)}\n`);
+
+    const hosts = Object.keys(fleet.hosts).length;
+    const roles = Object.keys(fleet.roles).length;
+    emit({
+      json: ctx.json,
+      result: { file: target, source, hosts, roles, unassigned, skipped },
+      text: () => {
+        const lines = [`Wrote ${target} from ${source}: ${hosts} hosts, ${roles} roles.`];
+        if (unassigned.length > 0)
+          lines.push(
+            '',
+            `${unassigned.length} host(s) need a role (written with "roles": []):`,
+            ...unassigned.map((name) => `  ${name}`),
+          );
+        if (skipped.length > 0)
+          lines.push('', `Skipped (no HostName or User): ${skipped.join(', ')}`);
+        lines.push('', 'Next: fill in roles[].apps, then run `node-prof-cli fleet lint`.');
+        return lines.join('\n');
+      },
+    });
+  },
+
+  /** Resolve a selector and show the blast radius before anything touches a host. */
+  async hosts(_rest, ctx) {
+    const { fleet, source } = await loadFleet({ file: ctx.fleetPath });
+    const selector = ctx.values.hosts ?? 'all';
+    const selected = resolveHosts(fleet, selector);
+    const expected = selected.reduce((sum, host) => sum + host.apps.length, 0);
+    const noCapture = selected.filter((host) => !host.capture).length;
+
+    emit({
+      json: ctx.json,
+      result: { fleet: source, selector, hosts: selected },
+      text: () => {
+        if (selected.length === 0) return `No hosts match "${selector}" in ${source}.`;
+        const rows = table(
+          selected.map((host) => ({
+            host: host.name,
+            roles: host.roles.join(',') || '-',
+            dc: host.dc ?? '',
+            capture: host.capture ? 'yes' : 'no',
+            apps: host.apps.length,
+            ssh: host.ssh === host.name ? '' : host.ssh,
+          })),
+          [
+            { key: 'host', label: 'HOST' },
+            { key: 'roles', label: 'ROLES' },
+            { key: 'dc', label: 'DC' },
+            { key: 'capture', label: 'CAPTURE' },
+            { key: 'apps', label: 'APPS', align: 'right' },
+            { key: 'ssh', label: 'SSH' },
+          ],
+        );
+        const summary = [`${selected.length} host(s)`, `${expected} expected process(es)`];
+        if (noCapture > 0) summary.push(`${noCapture} not a capture target`);
+        return `${rows}\n${summary.join(', ')}`;
+      },
+    });
+  },
+
+  /** Static checks only; never touches the network. Exits 1 when there are errors. */
+  async lint(_rest, ctx) {
+    const { fleet, source } = await loadFleet({ file: ctx.fleetPath });
+    let sshAliases;
+    try {
+      const { entries } = await readSshConfig(ctx);
+      sshAliases = new Set(entries.map((entry) => entry.alias));
+    } catch {
+      ctx.debug('ssh config not readable; skipping alias checks');
+    }
+
+    const { errors, warnings } = validateFleet(fleet, { sshAliases });
+    const hosts = Object.keys(fleet.hosts ?? {}).length;
+    const roles = Object.keys(fleet.roles ?? {}).length;
+
+    emit({
+      json: ctx.json,
+      result: { fleet: source, ok: errors.length === 0, hosts, roles, errors, warnings },
+      text: () => {
+        const lines = [];
+        if (errors.length > 0)
+          lines.push(`errors (${errors.length})`, ...errors.map((message) => `  - ${message}`));
+        if (warnings.length > 0) {
+          if (lines.length > 0) lines.push('');
+          lines.push(
+            `warnings (${warnings.length})`,
+            ...warnings.map((message) => `  - ${message}`),
+          );
+        }
+        if (lines.length > 0) lines.push('');
+        lines.push(
+          errors.length === 0
+            ? `${source}: ok (${hosts} hosts, ${roles} roles, ${warnings.length} warning(s))`
+            : `${source}: ${errors.length} error(s), ${warnings.length} warning(s)`,
+        );
+        return lines.join('\n');
+      },
+    });
+
+    if (errors.length > 0)
+      throw Object.assign(new Error(`${source} has ${errors.length} error(s)`), {
+        code: EXIT.ERROR,
+      });
+  },
+};

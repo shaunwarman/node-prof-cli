@@ -1,0 +1,89 @@
+{
+  "header": {
+    "reportVersion": 3,
+    "event": "Allocation failed - JavaScript heap out of memory",
+    "trigger": "OOMError",
+    "filename": "report.20261104.164821.208257.0.001.json",
+    "dumpEventTime": "2026-11-04T16:48:21Z",
+    "dumpEventTimeStamp": "1793810901646",
+    "processId": 208257,
+    "threadId": 0,
+    "cwd": "/var/www/production/source",
+    "commandLine": [
+      "/home/deploy/n/bin/node",
+      "--report-on-fatalerror",
+      "--report-directory=/var/tmp/node-reports",
+      "/home/deploy/n/lib/node_modules/pm2/lib/ProcessContainer.js"
+    ],
+    "nodejsVersion": "v18.20.4",
+    "arch": "x64",
+    "platform": "linux"
+  },
+  "javascriptStack": { "message": "No stack.", "stack": ["Unavailable."] },
+  "nativeStack": [
+    {
+      "pc": "0x1",
+      "symbol": "node::TriggerNodeReport(v8::Isolate*, node::Environment*, char const*) [node /var/www/production/source/api.js]"
+    },
+    {
+      "pc": "0x2",
+      "symbol": "node::OOMErrorHandler(char const*, bool) [node /var/www/production/source/api.js]"
+    },
+    {
+      "pc": "0x3",
+      "symbol": "v8::Utils::ReportOOMFailure(v8::internal::Isolate*, char const*, bool) [node /var/www/production/source/api.js]"
+    },
+    {
+      "pc": "0x4",
+      "symbol": "v8::internal::V8::FatalProcessOutOfMemory(v8::internal::Isolate*, char const*, bool) [node /var/www/production/source/api.js]"
+    },
+    {
+      "pc": "0x5",
+      "symbol": "v8::internal::Heap::CollectGarbage(v8::internal::AllocationSpace) [node /var/www/production/source/api.js]"
+    },
+    {
+      "pc": "0x6",
+      "symbol": "v8::internal::Factory::NewJSArray(v8::internal::ElementsKind, int, int) [node /var/www/production/source/api.js]"
+    },
+    {
+      "pc": "0x7",
+      "symbol": "v8::internal::JsonParser<unsigned short>::BuildJsonArray() [node /var/www/production/source/api.js]"
+    },
+    {
+      "pc": "0x8",
+      "symbol": "v8::internal::Builtin_JsonParse(int, unsigned long*, v8::internal::Isolate*) [node /var/www/production/source/api.js]"
+    }
+  ],
+  "javascriptHeap": {
+    "totalMemory": 2198679552,
+    "executableMemory": 15486976,
+    "totalCommittedMemory": 2150002688,
+    "availableMemory": 74485576,
+    "usedMemory": 2049340728,
+    "memoryLimit": 2197815296,
+    "externalMemory": 53501996,
+    "heapSpaces": {
+      "read_only_space": { "used": 0 },
+      "old_space": { "used": 632133584 },
+      "code_space": { "used": 14549568 },
+      "map_space": { "used": 15722136 },
+      "large_object_space": { "used": 1434060424 },
+      "code_large_object_space": { "used": 2176064 },
+      "new_large_object_space": { "used": 0 },
+      "new_space": { "used": 0 }
+    }
+  },
+  "resourceUsage": {
+    "free_memory": 1376632832,
+    "total_memory": 15801159680,
+    "rss": 2509447168,
+    "userCpuSeconds": 134.657,
+    "kernelCpuSeconds": 17.0898
+  },
+  "environmentVariables": {
+    "NODE_ENV": "production",
+    "DB_PASSWORD": "hunter2-do-not-print",
+    "API_SECRET": "s3cr3t-do-not-print"
+  },
+  "networkInterfaces": [{ "name": "eth0", "address": "203.0.113.7" }]
+}

@@ -30,6 +30,7 @@
   },
   "files": [
     "src/",
+    "probes/",
     "docs/spec.md",
     "README.md",
     "LICENSE.md"
